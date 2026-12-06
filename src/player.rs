@@ -186,14 +186,6 @@ impl Playback {
           return Ok(());
         }
       }
-      if self
-        .pending_click
-        .is_some_and(|deadline| Instant::now() >= deadline)
-      {
-        self.pending_click = None;
-        self.toggle_playback();
-        self.redraw = true;
-      }
       ui.save_geometry_if_due();
       self.receive()?;
       self.update_clock();
@@ -419,15 +411,15 @@ impl Playback {
           None
         };
         let content = !button && !expanded && fraction.is_none();
+        // The first click toggles playback at once. A second click inside the
+        // double-click interval toggles it back and switches fullscreen, so a
+        // double click leaves playback as it was.
         let is_double = content
           && clicks % 2 == 0
           && self
             .pending_click
             .is_some_and(|deadline| Instant::now() < deadline);
-        if self.pending_click.is_some() && !is_double {
-          self.pending_click = None;
-          self.toggle_playback();
-        }
+        self.pending_click = None;
         if expanded {
           self.extended_menu = !self.extended_menu;
         } else if button {
@@ -435,9 +427,10 @@ impl Playback {
         } else if let Some(fraction) = fraction {
           self.seek_fraction(fraction);
         } else if is_double {
-          self.pending_click = None;
+          self.toggle_playback();
           ui.fullscreen();
         } else {
+          self.toggle_playback();
           self.pending_click = Some(Instant::now() + ui.double_click_interval());
         }
       }

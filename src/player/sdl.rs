@@ -128,6 +128,9 @@ pub struct Ui {
   media_path: PathBuf,
   default_size_pending: bool,
   geometry_changed_at: Option<Instant>,
+  /// Saved client position still to be enforced after the window is mapped,
+  /// with a deadline for window managers that report no frame size.
+  restore_position: Option<((i32, i32), Instant)>,
   visible: bool,
 }
 
@@ -208,6 +211,7 @@ impl Ui {
         media_path,
         default_size_pending: geometry.size.is_none(),
         geometry_changed_at: None,
+        restore_position: None,
         visible: false,
       })
     }
@@ -271,12 +275,44 @@ impl Ui {
       SDL_SetWindowInputFocus(self.window);
     }
     self.visible = true;
+    self.restore_position = self
+      .geometry
+      .position
+      .map(|position| (position, Instant::now() + Duration::from_secs(1)));
     self.remember();
+  }
+
+  /// The window is created at the saved client position, but X11 window
+  /// managers place the frame there and shift the client area down by the title
+  /// bar, so each launch would drift. Once the frame size is known SDL moves the
+  /// window relative to it: ask for the saved position again, then let the
+  /// normal bookkeeping record where the client area really is.
+  fn restore_position(&mut self) {
+    let Some(((x, y), deadline)) = self.restore_position else {
+      return;
+    };
+    unsafe {
+      let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
+      SDL_GetWindowBordersSize(self.window, &mut top, &mut left, &mut bottom, &mut right);
+      if top == 0 && left == 0 && bottom == 0 && right == 0 && Instant::now() < deadline {
+        return;
+      }
+      self.restore_position = None;
+      // SDL still reports the requested position until the window manager's
+      // placement arrives, so always move: SDL offsets the frame itself.
+      SDL_SetWindowPosition(self.window, x, y);
+    }
   }
 
   fn remember(&mut self) {
     if !self.visible {
       return;
+    }
+    if self.restore_position.is_some() {
+      self.restore_position();
+      if self.restore_position.is_some() {
+        return;
+      }
     }
     unsafe {
       let flags = SDL_GetWindowFlags(self.window);
@@ -305,6 +341,9 @@ impl Ui {
   }
 
   pub fn save_geometry_if_due(&mut self) {
+    if self.restore_position.is_some() {
+      self.remember();
+    }
     if self
       .geometry_changed_at
       .is_some_and(|changed| changed.elapsed() >= Duration::from_millis(300))
@@ -958,14 +997,20 @@ impl Ui {
         h: box_h,
       };
       if index == scaling.index() {
+        // A two-pixel white frame with a dark one-pixel border on both sides,
+        // visible on any background like the outlined text glyphs.
+        let inset = |n: i32| Rect {
+          x: rect.x + n,
+          y: rect.y + n,
+          w: rect.w - 2 * n,
+          h: rect.h - 2 * n,
+        };
+        self.color((0, 0, 0));
+        self.outline(inset(-1));
+        self.outline(inset(2));
         self.color((255, 255, 255));
-        self.outline(rect);
-        self.outline(Rect {
-          x: rect.x + 2,
-          y: rect.y + 2,
-          w: rect.w - 4,
-          h: rect.h - 4,
-        });
+        self.outline(inset(0));
+        self.outline(inset(1));
       }
       let dst = Rect {
         x: rect.x + (rect.w - text_w) / 2,

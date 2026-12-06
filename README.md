@@ -4,7 +4,7 @@ A minimal video player with a Rust playback engine. It uses FFmpeg for demuxing 
 
 The bundled FFmpeg build supports MP4/MOV, Matroska/WebM, AVI, and MPEG-TS. Common codecs include H.264, HEVC (including 10-bit HDR), AV1, VP8, VP9, AAC, Opus, AC-3, E-AC-3, TrueHD, and DTS. Dolby Vision streams play their HDR10 base layer; the enhancement layer is skipped. HDR10 and HLG content is tone-mapped to SDR with the BT.2390 curve: the 203 nit reference white stays close to SDR white and highlights up to the stream's peak are compressed above it.
 
-Scroll over the video to zoom around the pointer; hold the middle mouse button and drag to move the picture. Zoom ranges from 0.1× to 16× in 1.1× wheel steps. Zoom and position are saved immediately per file. Press Backspace to fit and center the video in the window. A single left click changes playback after the double-click interval; double-clicking toggles fullscreen without changing playback state.
+Scroll over the video to zoom around the pointer; hold the middle mouse button and drag to move the picture. Zoom ranges from 0.1× to 16× in 1.1× wheel steps. Zoom and position are saved immediately per file. Press Backspace to fit and center the video in the window. A single left click toggles playback at once; double-clicking toggles fullscreen and leaves playback as it was before the first click.
 
 Right-click to toggle the menu. Left-click the video or the menu button to toggle playback. The seekbar appears at the bottom when the menu is open. Hover over it to preview a timestamp and left-click to jump there.
 
@@ -12,7 +12,7 @@ While paused, Ctrl+Left and Ctrl+Right move one video frame backward or forward.
 
 In menu mode, click the three-line icon at the upper right or press the physical S/Ы key to toggle the extended menu. The controls work even when the menu is hidden, independently of keyboard layout and Caps Lock: 1/2 adjust brightness, 3/4 contrast, 5/6 gamma, and 7/8 saturation. Values start at zero, change one step at a time, and range from -100 to 100. Press 0 to reset these four picture settings without changing the sound. Physical X/Ч and C/С decrease and increase volume in 2.5% steps; Z/Я toggles mute. Keyboard volume and mute buttons work when delivered by SDL. Ctrl+C cycles audio and video tracks together; A cycles audio tracks.
 
-Physical O/Щ cycles video scaling through Nearest, Linear (the default), and Bicubic (through FFmpeg libswscale). The modes are listed vertically on the right side of the extended menu, the selected mode is outlined, and the choice is saved per file.
+Physical O/Щ cycles video scaling through Nearest, Linear (the default), and Bicubic (through FFmpeg libswscale). The modes are listed vertically on the right side of the extended menu, the selected mode is outlined in white with a dark border so the frame stays visible on any picture, and the choice is saved per file.
 
 Picture and audio settings are saved immediately per canonical file path in `~/.config/toview/saves/<sha256>/playback/settings.txt` and restored on the next opening. Picture controls operate on video pixels only: brightness adds value/100, contrast multiplies distance from 0.5 by 2^(value/100), gamma applies the exponent 2^(-value/100), and saturation multiplies distance from luminance by 2^(value/100). Channels are clamped to the displayable range; zero preserves the original frame exactly.
 
@@ -20,7 +20,7 @@ By default, the window stays open on the last frame. Use `--close-on-end=1`, `--
 
 Errors are written to standard error by default. Use `--out-err=/path/to/log-file` to redirect the player's error output to a file; the file is replaced on each launch.
 
-The player restores its window position and size across launches. After the window stops moving or resizing for 300 ms, it saves the normal window geometry as two space-separated integers per file in `~/.config/toview/saves/<sha256>/window/position.txt` and `size.txt`. The hash is SHA-256 of the canonical absolute file path. New files open at the video's native display size, centered on the monitor containing the pointer. Videos larger than four fifths of that monitor's usable width or height are scaled down to the largest size satisfying both limits while preserving aspect ratio. Videos smaller than 100 pixels on either axis are proportionally enlarged until both axes reach at least 100 pixels, unless the display limit prevents it.
+The player restores its window position and size across launches. The saved position is that of the video area, so a window manager that places the frame at the requested point and adds a title bar does not move the window down on every launch. After the window stops moving or resizing for 300 ms, it saves the normal window geometry as two space-separated integers per file in `~/.config/toview/saves/<sha256>/window/position.txt` and `size.txt`. The hash is SHA-256 of the canonical absolute file path. New files open at the video's native display size, centered on the monitor containing the pointer. Videos larger than four fifths of that monitor's usable width or height are scaled down to the largest size satisfying both limits while preserving aspect ratio. Videos smaller than 100 pixels on either axis are proportionally enlarged until both axes reach at least 100 pixels, unless the display limit prevents it.
 
 ## Building on Debian or Ubuntu
 
