@@ -1,4 +1,4 @@
-use super::ffi::*;
+use super::{ffi::*, tonemap};
 use std::{
   ffi::{CStr, CString, c_int, c_void},
   ptr::{self, NonNull},
@@ -356,6 +356,10 @@ fn time(value: i64, base: AVRational) -> Option<i64> {
 #[derive(Default)]
 struct ConvertVideo {
   raw: *mut SwsContext,
+  /// Tone mapper for HDR streams, rebuilt when the frame parameters change.
+  mapper: Option<(tonemap::Parameters, tonemap::ToneMapper)>,
+  /// 10-bit staging planes for HDR frames that need swscale first.
+  staging: Vec<u16>,
 }
 
 impl ConvertVideo {
@@ -386,47 +390,17 @@ impl ConvertVideo {
       } else {
         1.0
       };
-    unsafe {
-      self.raw = sws_getCachedContext(
-        self.raw,
-        width,
-        height,
-        frame.format as AVPixelFormat,
-        width,
-        height,
-        AVPixelFormat_AV_PIX_FMT_YUV420P,
-        SWS_BILINEAR as i32,
-        ptr::null_mut(),
-        ptr::null_mut(),
-        ptr::null(),
-      );
-      if self.raw.is_null() {
-        return Err(crate::i18n::tr("could not configure video conversion"));
+    let (matrix, full_range) = match hdr_transfer(frame) {
+      Some(transfer) => {
+        self.tone_map(frame, transfer, &mut planes)?;
+        (ColorMatrix::Bt709, false)
       }
-      let (y, rest) = planes.split_at_mut(luma);
-      let (u, v) = rest.split_at_mut(chroma);
-      let output = [
-        y.as_mut_ptr(),
-        u.as_mut_ptr(),
-        v.as_mut_ptr(),
-        ptr::null_mut(),
-      ];
-      let pitch = chroma_width(width);
-      check(
-        sws_scale(
-          self.raw,
-          frame.data.as_ptr().cast(),
-          frame.linesize.as_ptr(),
-          0,
-          height,
-          output.as_ptr(),
-          [width, pitch, pitch, 0].as_ptr(),
-        ),
-        "convert video frame",
-      )?;
-    }
+      None => {
+        self.scale(frame, &mut planes)?;
+        color_description(frame)
+      }
+    };
     planes.truncate(luma + 2 * chroma);
-    let (matrix, full_range) = color_description(frame);
     Ok(Video {
       number,
       pts,
@@ -473,6 +447,195 @@ fn color_description(frame: &AVFrame) -> (ColorMatrix, bool) {
     ColorMatrix::Unknown
   };
   (matrix, frame.color_range == AVColorRange_AVCOL_RANGE_JPEG)
+}
+
+impl ConvertVideo {
+  /// Converts any SDR frame to 8-bit yuv420p with swscale.
+  fn scale(&mut self, frame: &AVFrame, planes: &mut [u8]) -> Result<(), String> {
+    let (width, height) = (frame.width, frame.height);
+    let (luma, chroma) = plane_lengths(width, height);
+    let (y, rest) = planes.split_at_mut(luma);
+    let (u, v) = rest.split_at_mut(chroma);
+    let output = [
+      y.as_mut_ptr(),
+      u.as_mut_ptr(),
+      v.as_mut_ptr(),
+      ptr::null_mut(),
+    ];
+    let pitch = chroma_width(width);
+    self.convert(
+      frame,
+      AVPixelFormat_AV_PIX_FMT_YUV420P,
+      output,
+      [width, pitch, pitch, 0],
+    )
+  }
+
+  fn convert(
+    &mut self,
+    frame: &AVFrame,
+    format: AVPixelFormat,
+    output: [*mut u8; 4],
+    strides: [i32; 4],
+  ) -> Result<(), String> {
+    unsafe {
+      self.raw = sws_getCachedContext(
+        self.raw,
+        frame.width,
+        frame.height,
+        frame.format as AVPixelFormat,
+        frame.width,
+        frame.height,
+        format,
+        SWS_BILINEAR as i32,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        ptr::null(),
+      );
+      if self.raw.is_null() {
+        return Err(crate::i18n::tr("could not configure video conversion"));
+      }
+      check(
+        sws_scale(
+          self.raw,
+          frame.data.as_ptr().cast(),
+          frame.linesize.as_ptr(),
+          0,
+          frame.height,
+          output.as_ptr(),
+          strides.as_ptr(),
+        ),
+        "convert video frame",
+      )?;
+    }
+    Ok(())
+  }
+
+  /// Tone-maps a PQ or HLG frame to SDR BT.709 yuv420p. Frames decoded as
+  /// 10- or 12-bit 4:2:0 are read in place; other layouts pass through
+  /// swscale into 10-bit staging planes first, without any colour change.
+  fn tone_map(
+    &mut self,
+    frame: &AVFrame,
+    transfer: tonemap::Transfer,
+    planes: &mut [u8],
+  ) -> Result<(), String> {
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let (luma, chroma) = plane_lengths(frame.width, frame.height);
+    let pitch = chroma_width(frame.width) as usize;
+    let format = frame.format as AVPixelFormat;
+    let direct = if format == AVPixelFormat_AV_PIX_FMT_YUV420P10LE {
+      Some(10)
+    } else if format == AVPixelFormat_AV_PIX_FMT_YUV420P12LE {
+      Some(12)
+    } else {
+      None
+    };
+    let bits = direct.unwrap_or(10);
+    let parameters = tonemap::Parameters {
+      transfer,
+      matrix: if frame.colorspace == AVColorSpace_AVCOL_SPC_BT709 {
+        tonemap::Matrix::Bt709
+      } else {
+        tonemap::Matrix::Bt2020
+      },
+      wide_gamut: frame.color_primaries != AVColorPrimaries_AVCOL_PRI_BT709,
+      full_range: frame.color_range == AVColorRange_AVCOL_RANGE_JPEG,
+      bits,
+      peak: match transfer {
+        tonemap::Transfer::Pq => peak_luminance(frame),
+        tonemap::Transfer::Hlg => tonemap::DEFAULT_PEAK,
+      },
+    };
+    if self
+      .mapper
+      .as_ref()
+      .is_none_or(|(current, _)| *current != parameters)
+    {
+      self.mapper = Some((parameters, tonemap::ToneMapper::new(parameters)));
+    }
+    let source = if direct.is_some() {
+      let plane = |index: usize, rows: usize| unsafe {
+        let pitch = (frame.linesize[index].max(0) as usize) / 2;
+        (
+          std::slice::from_raw_parts(frame.data[index].cast::<u16>(), pitch * rows),
+          pitch,
+        )
+      };
+      let (y, y_pitch) = plane(0, height);
+      let (u, uv_pitch) = plane(1, chroma_width(frame.height) as usize);
+      let (v, _) = plane(2, chroma_width(frame.height) as usize);
+      tonemap::Source {
+        y,
+        u,
+        v,
+        y_pitch,
+        uv_pitch,
+      }
+    } else {
+      self.staging.resize(luma + 2 * chroma + 64, 0);
+      let (y, rest) = self.staging.split_at_mut(luma);
+      let (u, v) = rest.split_at_mut(chroma);
+      let output = [
+        y.as_mut_ptr().cast::<u8>(),
+        u.as_mut_ptr().cast::<u8>(),
+        v.as_mut_ptr().cast::<u8>(),
+        ptr::null_mut(),
+      ];
+      let strides = [frame.width * 2, pitch as i32 * 2, pitch as i32 * 2, 0];
+      self.convert(frame, AVPixelFormat_AV_PIX_FMT_YUV420P10LE, output, strides)?;
+      let (y, rest) = self.staging.split_at(luma);
+      let (u, v) = rest.split_at(chroma);
+      tonemap::Source {
+        y,
+        u,
+        v: &v[..chroma],
+        y_pitch: width,
+        uv_pitch: pitch,
+      }
+    };
+    let (_, mapper) = self.mapper.as_ref().unwrap();
+    mapper.apply(&source, width, height, planes);
+    Ok(())
+  }
+}
+
+/// The HDR transfer function of a frame, if it has one the tone mapper handles.
+fn hdr_transfer(frame: &AVFrame) -> Option<tonemap::Transfer> {
+  if frame.color_trc == AVColorTransferCharacteristic_AVCOL_TRC_SMPTE2084 {
+    Some(tonemap::Transfer::Pq)
+  } else if frame.color_trc == AVColorTransferCharacteristic_AVCOL_TRC_ARIB_STD_B67 {
+    Some(tonemap::Transfer::Hlg)
+  } else {
+    None
+  }
+}
+
+/// Peak luminance of an HDR stream in nits: MaxCLL when present, otherwise
+/// the mastering display's maximum, otherwise a common default.
+fn peak_luminance(frame: &AVFrame) -> f32 {
+  unsafe {
+    let light =
+      av_frame_get_side_data(frame, AVFrameSideDataType_AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+    if !light.is_null() && (*light).size >= size_of::<AVContentLightMetadata>() {
+      let max_cll = (*(*light).data.cast::<AVContentLightMetadata>()).MaxCLL;
+      if max_cll > 0 {
+        return max_cll as f32;
+      }
+    }
+    let mastering = av_frame_get_side_data(
+      frame,
+      AVFrameSideDataType_AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+    );
+    if !mastering.is_null() && (*mastering).size >= size_of::<AVMasteringDisplayMetadata>() {
+      let metadata = &*(*mastering).data.cast::<AVMasteringDisplayMetadata>();
+      let max = metadata.max_luminance;
+      if metadata.has_luminance != 0 && max.num > 0 && max.den > 0 {
+        return max.num as f32 / max.den as f32;
+      }
+    }
+  }
+  tonemap::DEFAULT_PEAK
 }
 
 impl Drop for ConvertVideo {

@@ -2,7 +2,7 @@
 
 A minimal video player with a Rust playback engine. It uses FFmpeg for demuxing and decoding and SDL2 for the window, input, and output. Open a local video file to start playback immediately. Press Space to toggle pause. Esc or the physical V/М key toggles the menu overlay in the upper-left corner and preserves the current playback state. Press the physical F/А key to toggle fullscreen, regardless of keyboard layout or Caps Lock. To quit, press the physical Q/Й key in any keyboard layout or use the window's close button.
 
-The bundled FFmpeg build supports MP4/MOV, Matroska/WebM, AVI, and MPEG-TS. Common codecs include H.264, HEVC (including 10-bit HDR), AV1, VP8, VP9, AAC, Opus, AC-3, E-AC-3, TrueHD, and DTS. Dolby Vision streams play their HDR10 base layer; the enhancement layer is skipped. HDR content is shown without tone mapping.
+The bundled FFmpeg build supports MP4/MOV, Matroska/WebM, AVI, and MPEG-TS. Common codecs include H.264, HEVC (including 10-bit HDR), AV1, VP8, VP9, AAC, Opus, AC-3, E-AC-3, TrueHD, and DTS. Dolby Vision streams play their HDR10 base layer; the enhancement layer is skipped. HDR10 and HLG content is tone-mapped to SDR with the BT.2390 curve: the 203 nit reference white stays close to SDR white and highlights up to the stream's peak are compressed above it.
 
 Scroll over the video to zoom around the pointer; hold the middle mouse button and drag to move the picture. Zoom ranges from 0.1× to 16× in 1.1× wheel steps. Zoom and position are saved immediately per file. Press Backspace to fit and center the video in the window. A single left click changes playback after the double-click interval; double-clicking toggles fullscreen without changing playback state.
 

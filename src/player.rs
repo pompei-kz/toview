@@ -6,6 +6,7 @@ mod platform;
 mod sdl;
 mod seekbar;
 mod settings;
+mod tonemap;
 mod view;
 mod visualizer;
 
