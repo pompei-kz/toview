@@ -2,7 +2,7 @@
 
 A minimal video player with a Rust playback engine. It uses FFmpeg for demuxing and decoding and SDL2 for the window, input, and output. Open a local video file to start playback immediately. Press Space to toggle pause. Esc or the physical V/М key toggles the menu overlay in the upper-left corner and preserves the current playback state. Press the physical F/А key to toggle fullscreen, regardless of keyboard layout or Caps Lock. To quit, press the physical Q/Й key in any keyboard layout or use the window's close button.
 
-The bundled FFmpeg build supports MP4/MOV, Matroska/WebM, AVI, and MPEG-TS. Common codecs include H.264, HEVC, AV1, VP8, VP9, AAC, and Opus.
+The bundled FFmpeg build supports MP4/MOV, Matroska/WebM, AVI, and MPEG-TS. Common codecs include H.264, HEVC (including 10-bit HDR), AV1, VP8, VP9, AAC, Opus, AC-3, E-AC-3, TrueHD, and DTS. Dolby Vision streams play their HDR10 base layer; the enhancement layer is skipped. HDR content is shown without tone mapping.
 
 Scroll over the video to zoom around the pointer; hold the middle mouse button and drag to move the picture. Zoom ranges from 0.1× to 16× in 1.1× wheel steps. Zoom and position are saved immediately per file. Press Backspace to fit and center the video in the window. A single left click changes playback after the double-click interval; double-clicking toggles fullscreen without changing playback state.
 
@@ -27,7 +27,7 @@ The player restores its window position and size across launches. After the wind
 Install Rust with Cargo, then install the build tools and X11 headers listed below. If the static X11 archives are missing, the build script can download and extract the X11 packages into the Cargo build directory without administrator privileges.
 
 ```sh
-sudo apt install build-essential binutils pkg-config curl xz-utils bzip2 clang libclang-dev gettext \
+sudo apt install build-essential binutils pkg-config curl xz-utils bzip2 nasm clang libclang-dev gettext \
   libx11-dev libxext-dev libxcb1-dev libxau-dev libxdmcp-dev x11proto-dev xtrans-dev
 cargo build --release
 ./target/release/toview /path/to/video/file.mp4

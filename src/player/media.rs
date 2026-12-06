@@ -54,6 +54,19 @@ pub struct Metadata {
   pub rotation: f64,
 }
 
+/// The matrix a renderer should use to turn the frame's YUV samples into RGB.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ColorMatrix {
+  Bt601,
+  Bt709,
+  /// Let the renderer pick by resolution: BT.601 up to 576 lines, BT.709 above.
+  #[default]
+  Unknown,
+}
+
+/// A decoded frame as planar 8-bit YUV 4:2:0: the Y plane, then U, then V.
+/// Chroma planes are `chroma_width()` × `chroma_height()`. The last step to
+/// RGB belongs to the renderer, which converts far cheaper than swscale.
 pub struct Video {
   pub number: u64,
   pub pts: i64,
@@ -61,7 +74,28 @@ pub struct Video {
   pub width: i32,
   pub height: i32,
   pub aspect: f64,
-  pub pixels: Vec<u8>,
+  pub matrix: ColorMatrix,
+  pub full_range: bool,
+  pub planes: Vec<u8>,
+}
+
+/// Row width of the chroma planes for a frame `width` pixels wide.
+pub fn chroma_width(width: i32) -> i32 {
+  (width + 1) / 2
+}
+
+/// Byte lengths of the luma plane and of one chroma plane.
+pub fn plane_lengths(width: i32, height: i32) -> (usize, usize) {
+  let luma = width.max(0) as usize * height.max(0) as usize;
+  let chroma = chroma_width(width) as usize * chroma_width(height) as usize;
+  (luma, chroma)
+}
+
+impl Video {
+  pub fn luma(&self) -> &[u8] {
+    let (luma, _) = plane_lengths(self.width, self.height);
+    &self.planes[..luma]
+  }
 }
 
 pub struct Audio {
@@ -342,7 +376,9 @@ impl ConvertVideo {
         ],
       ));
     }
-    let mut pixels = vec![0; width as usize * height as usize * 4 + 64];
+    let (luma, chroma) = plane_lengths(width, height);
+    // Trailing slack keeps vectorised swscale stores inside the allocation.
+    let mut planes = vec![0; luma + 2 * chroma + 64];
     let ratio = frame.sample_aspect_ratio;
     let aspect = width as f64 / height as f64
       * if ratio.num > 0 && ratio.den > 0 {
@@ -358,7 +394,7 @@ impl ConvertVideo {
         frame.format as AVPixelFormat,
         width,
         height,
-        AVPixelFormat_AV_PIX_FMT_RGBA,
+        AVPixelFormat_AV_PIX_FMT_YUV420P,
         SWS_BILINEAR as i32,
         ptr::null_mut(),
         ptr::null_mut(),
@@ -367,12 +403,15 @@ impl ConvertVideo {
       if self.raw.is_null() {
         return Err(crate::i18n::tr("could not configure video conversion"));
       }
+      let (y, rest) = planes.split_at_mut(luma);
+      let (u, v) = rest.split_at_mut(chroma);
       let output = [
-        pixels.as_mut_ptr(),
-        ptr::null_mut(),
-        ptr::null_mut(),
+        y.as_mut_ptr(),
+        u.as_mut_ptr(),
+        v.as_mut_ptr(),
         ptr::null_mut(),
       ];
+      let pitch = chroma_width(width);
       check(
         sws_scale(
           self.raw,
@@ -381,11 +420,13 @@ impl ConvertVideo {
           0,
           height,
           output.as_ptr(),
-          [width * 4, 0, 0, 0].as_ptr(),
+          [width, pitch, pitch, 0].as_ptr(),
         ),
         "convert video frame",
       )?;
     }
+    planes.truncate(luma + 2 * chroma);
+    let (matrix, full_range) = color_description(frame);
     Ok(Video {
       number,
       pts,
@@ -393,9 +434,45 @@ impl ConvertVideo {
       width,
       height,
       aspect,
-      pixels,
+      matrix,
+      full_range,
+      planes,
     })
   }
+}
+
+/// How the YUV planes produced for `frame` should be interpreted. Conversions
+/// between YUV formats keep the source matrix and range, so they pass through.
+/// RGB sources go through swscale's default matrix: BT.601, limited range.
+fn color_description(frame: &AVFrame) -> (ColorMatrix, bool) {
+  let rgb = unsafe {
+    let descriptor = av_pix_fmt_desc_get(frame.format as AVPixelFormat);
+    !descriptor.is_null() && (*descriptor).flags & AV_PIX_FMT_FLAG_RGB as u64 != 0
+  };
+  if rgb {
+    return (ColorMatrix::Bt601, false);
+  }
+  let matrix = if [
+    AVColorSpace_AVCOL_SPC_BT709,
+    AVColorSpace_AVCOL_SPC_BT2020_NCL,
+    AVColorSpace_AVCOL_SPC_BT2020_CL,
+  ]
+  .contains(&frame.colorspace)
+  {
+    ColorMatrix::Bt709
+  } else if [
+    AVColorSpace_AVCOL_SPC_BT470BG,
+    AVColorSpace_AVCOL_SPC_SMPTE170M,
+    AVColorSpace_AVCOL_SPC_SMPTE240M,
+    AVColorSpace_AVCOL_SPC_FCC,
+  ]
+  .contains(&frame.colorspace)
+  {
+    ColorMatrix::Bt601
+  } else {
+    ColorMatrix::Unknown
+  };
+  (matrix, frame.color_range == AVColorRange_AVCOL_RANGE_JPEG)
 }
 
 impl Drop for ConvertVideo {
@@ -642,18 +719,8 @@ struct Media {
 impl Media {
   fn open(path: &CStr, requested: Arc<AtomicU64>) -> Result<Self, String> {
     let input = Input::open(path, requested)?;
-    let video_stream = input.stream(AVMediaType_AVMEDIA_TYPE_VIDEO);
-    let video = video_stream.map(Decoder::open).transpose()?;
-    let audio =
-      input
-        .stream(AVMediaType_AVMEDIA_TYPE_AUDIO)
-        .and_then(|stream| match Decoder::open(stream) {
-          Ok(audio) => Some(audio),
-          Err(error) => {
-            eprintln!("toview: {error}");
-            None
-          }
-        });
+    let (video_stream, video) = open_track(&input, AVMediaType_AVMEDIA_TYPE_VIDEO).unzip();
+    let (_, audio) = open_track(&input, AVMediaType_AVMEDIA_TYPE_AUDIO).unzip();
     if video.is_none() && audio.is_none() {
       return Err(crate::i18n::tr("no playable audio or video stream"));
     }
@@ -876,6 +943,25 @@ impl Media {
     }
     Ok(())
   }
+}
+
+/// Opens a decoder for the preferred stream of `kind`, falling back to the
+/// other streams of that kind. A file whose default audio track uses a codec
+/// outside the bundled set, such as E-AC-3 next to AC-3 tracks, still plays
+/// with sound. Each failure is reported once.
+fn open_track(input: &Input, kind: AVMediaType) -> Option<(&AVStream, Decoder)> {
+  let preferred = input.stream(kind);
+  let others = input
+    .streams(kind)
+    .into_iter()
+    .filter(|stream| preferred.is_none_or(|best| best.index != stream.index));
+  for stream in preferred.into_iter().chain(others) {
+    match Decoder::open(stream) {
+      Ok(decoder) => return Some((stream, decoder)),
+      Err(error) => eprintln!("toview: {error}"),
+    }
+  }
+  None
 }
 
 fn next_track<'a>(streams: &[&'a AVStream], current: i32) -> Option<&'a AVStream> {

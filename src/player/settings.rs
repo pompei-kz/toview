@@ -207,28 +207,41 @@ impl Settings {
 }
 
 impl PictureSettings {
-  pub fn apply(self, pixels: &[u8]) -> Cow<'_, [u8]> {
+  /// Applies the picture settings to a frame's YUV planes. Brightness,
+  /// contrast and gamma act on luma through one lookup table; saturation
+  /// scales chroma around its neutral value. Both tables respect the frame's
+  /// sample range so black and white levels stay where the renderer expects.
+  pub fn apply<'a>(self, video: &'a super::media::Video) -> Cow<'a, [u8]> {
     if self == Self::default() {
-      return Cow::Borrowed(pixels);
+      return Cow::Borrowed(&video.planes);
     }
     let brightness = self.brightness as f32 / 100.0;
     let contrast = 2_f32.powf(self.contrast as f32 / 100.0);
     let gamma = 2_f32.powf(-self.gamma as f32 / 100.0);
     let saturation = 2_f32.powf(self.saturation as f32 / 100.0);
-    let mut lut = [0_f32; 256];
-    for (i, value) in lut.iter_mut().enumerate() {
-      *value =
-        (((i as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness).clamp(0.0, 1.0)).powf(gamma);
+    let (black, white, chroma_max) = if video.full_range {
+      (0.0, 255.0, 255.0)
+    } else {
+      (16.0, 235.0, 240.0)
+    };
+    let mut luma = [0_u8; 256];
+    for (i, value) in luma.iter_mut().enumerate() {
+      let level = ((i as f32 - black) / (white - black) - 0.5) * contrast + 0.5 + brightness;
+      *value = (level.clamp(0.0, 1.0).powf(gamma) * (white - black) + black).round() as u8;
     }
-    let mut result = pixels.to_vec();
-    for pixel in result.chunks_exact_mut(4) {
-      let r = lut[pixel[0] as usize];
-      let g = lut[pixel[1] as usize];
-      let b = lut[pixel[2] as usize];
-      let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      for (channel, value) in pixel[..3].iter_mut().zip([r, g, b]) {
-        *channel = ((y + (value - y) * saturation).clamp(0.0, 1.0) * 255.0).round() as u8;
-      }
+    let mut chroma = [0_u8; 256];
+    for (i, value) in chroma.iter_mut().enumerate() {
+      *value = (128.0 + (i as f32 - 128.0) * saturation)
+        .round()
+        .clamp(255.0 - chroma_max, chroma_max) as u8;
+    }
+    let mut result = video.planes.clone();
+    let (y, uv) = result.split_at_mut(video.luma().len());
+    for sample in y {
+      *sample = luma[*sample as usize];
+    }
+    for sample in uv {
+      *sample = chroma[*sample as usize];
     }
     Cow::Owned(result)
   }
@@ -263,16 +276,56 @@ mod tests {
     );
   }
 
+  fn frame(planes: Vec<u8>, full_range: bool) -> super::super::media::Video {
+    super::super::media::Video {
+      number: 1,
+      pts: 0,
+      duration: 40_000,
+      width: 2,
+      height: 2,
+      aspect: 1.0,
+      matrix: Default::default(),
+      full_range,
+      planes,
+    }
+  }
+
   #[test]
-  fn neutral_and_modified_pixels() {
-    let source = [0, 127, 255, 42, 255, 0, 128, 255];
-    assert_eq!(PictureSettings::default().apply(&source).as_ref(), source);
-    let result = PictureSettings {
+  fn neutral_and_modified_planes() {
+    let video = frame(vec![16, 128, 235, 60, 128, 200], false);
+    assert_eq!(
+      PictureSettings::default().apply(&video).as_ref(),
+      video.planes
+    );
+    let brighter = PictureSettings {
       brightness: 20,
       ..Default::default()
     }
-    .apply(&source);
-    assert!(result[0] > source[0]);
-    assert_eq!(result[3], 42);
+    .apply(&video);
+    assert!(brighter[0] > 16 && brighter[1] > 128);
+    assert_eq!(brighter[2], 235, "white stays at the limited-range ceiling");
+    assert_eq!(
+      &brighter[4..],
+      &[128, 200],
+      "brightness leaves chroma alone"
+    );
+    let desaturated = PictureSettings {
+      saturation: -100,
+      ..Default::default()
+    }
+    .apply(&video);
+    assert_eq!(&desaturated[..4], &[16, 128, 235, 60]);
+    assert_eq!(desaturated[5], 164);
+    let full = frame(vec![0, 128, 255, 60, 0, 255], true);
+    let saturated = PictureSettings {
+      saturation: 100,
+      ..Default::default()
+    }
+    .apply(&full);
+    assert_eq!(
+      &saturated[4..],
+      &[0, 255],
+      "chroma clamps to the full range"
+    );
   }
 }

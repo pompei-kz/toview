@@ -92,16 +92,24 @@ if [[ ! -f "$prefix/lib/libSDL2.a" ]]; then
     )
 fi
 
+# FFmpeg's SIMD code paths come from assembly sources and need nasm or yasm.
+# Without them swscale and the decoders run plain C and cannot keep up with
+# 4K 10-bit video.
+if ! command -v nasm >/dev/null && ! command -v yasm >/dev/null; then
+    echo "Missing nasm or yasm; install the build dependencies from README.md." >&2
+    exit 1
+fi
+
 tar xf ffmpeg-7.1.1.tar.xz
 cd ffmpeg-7.1.1
 ./configure \
     --disable-autodetect --enable-static --disable-shared \
     --disable-programs --disable-doc --disable-avfilter \
-    --disable-network --disable-avdevice --disable-postproc --disable-x86asm \
+    --disable-network --disable-avdevice --disable-postproc \
     --disable-everything --enable-protocol=file \
     --enable-demuxer=mov,matroska,avi,mpegts \
-    --enable-decoder=h264,hevc,av1,mpeg4,vp8,vp9,mpeg2video,aac,mp3,opus,vorbis,ac3,alac,flac,pcm_s16le \
-    --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,mpegvideo,aac,mpegaudio,opus,ac3
+    --enable-decoder=h264,hevc,av1,mpeg4,vp8,vp9,mpeg2video,aac,mp3,opus,vorbis,ac3,eac3,truehd,mlp,dca,alac,flac,pcm_s16le \
+    --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,mpegvideo,aac,mpegaudio,opus,ac3,dca,mlp
 make -j"$jobs" libavformat/libavformat.a libavcodec/libavcodec.a \
     libswresample/libswresample.a libswscale/libswscale.a libavutil/libavutil.a
 

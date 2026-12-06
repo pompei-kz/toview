@@ -2,6 +2,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/display.h>
 #include <libavutil/frame.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 #define SDL_DISABLE_IMMINTRIN_H

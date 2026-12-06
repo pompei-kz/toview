@@ -115,7 +115,9 @@ pub struct Ui {
   keyboard_layout: Option<super::keyboard_layout::KeyboardLayout>,
   video: *mut SDL_Texture,
   video_size: (i32, i32),
-  video_pixels: Vec<u8>,
+  video_planes: Vec<u8>,
+  video_matrix: media::ColorMatrix,
+  video_full_range: bool,
   video_generation: u64,
   bicubic: *mut SwsContext,
   bicubic_video: *mut SDL_Texture,
@@ -193,7 +195,9 @@ impl Ui {
         },
         video: ptr::null_mut(),
         video_size: (0, 0),
-        video_pixels: Vec::new(),
+        video_planes: Vec::new(),
+        video_matrix: media::ColorMatrix::Unknown,
+        video_full_range: false,
         video_generation: 0,
         bicubic: ptr::null_mut(),
         bicubic_video: ptr::null_mut(),
@@ -455,18 +459,25 @@ impl Ui {
     frame: &media::Video,
     picture: super::settings::PictureSettings,
   ) -> Result<(), String> {
-    let pixels = picture.apply(&frame.pixels);
-    self.video_pixels.clear();
-    self.video_pixels.extend_from_slice(&pixels);
+    self.video_planes = picture.apply(frame).into_owned();
+    self.video_matrix = frame.matrix;
+    self.video_full_range = frame.full_range;
     self.video_generation = self.video_generation.wrapping_add(1);
+    let (luma, chroma) = media::plane_lengths(frame.width, frame.height);
+    if self.video_planes.len() < luma + 2 * chroma {
+      return Err(crate::i18n::tr("convert video frame"));
+    }
     unsafe {
       if self.video_size != (frame.width, frame.height) {
         if !self.video.is_null() {
           SDL_DestroyTexture(self.video);
         }
+        // The renderer converts YUV to RGB itself: the software renderer does
+        // it with SIMD code on upload, far cheaper than swscale producing RGBA
+        // on the decoding thread, and with a third of the bytes to copy.
         self.video = SDL_CreateTexture(
           self.renderer,
-          RGBA,
+          SDL_PixelFormatEnum_SDL_PIXELFORMAT_IYUV,
           SDL_TextureAccess_SDL_TEXTUREACCESS_STREAMING as i32,
           frame.width,
           frame.height,
@@ -476,11 +487,27 @@ impl Ui {
         }
         self.video_size = (frame.width, frame.height);
       }
-      if SDL_UpdateTexture(
+      // The mode is global in SDL and read when the texture is converted, so
+      // select it for every upload rather than once per texture.
+      SDL_SetYUVConversionMode(match (frame.full_range, frame.matrix) {
+        (true, _) => SDL_YUV_CONVERSION_MODE_SDL_YUV_CONVERSION_JPEG,
+        (false, media::ColorMatrix::Bt709) => SDL_YUV_CONVERSION_MODE_SDL_YUV_CONVERSION_BT709,
+        (false, media::ColorMatrix::Bt601) => SDL_YUV_CONVERSION_MODE_SDL_YUV_CONVERSION_BT601,
+        (false, media::ColorMatrix::Unknown) => {
+          SDL_YUV_CONVERSION_MODE_SDL_YUV_CONVERSION_AUTOMATIC
+        }
+      });
+      let pitch = media::chroma_width(frame.width);
+      let planes = self.video_planes.as_ptr();
+      if SDL_UpdateYUVTexture(
         self.video,
         ptr::null(),
-        pixels.as_ptr().cast(),
-        frame.width * 4,
+        planes,
+        frame.width,
+        planes.add(luma),
+        pitch,
+        planes.add(luma + chroma),
+        pitch,
       ) != 0
       {
         return Err(error());
@@ -490,7 +517,7 @@ impl Ui {
   }
 
   fn bicubic_texture(&mut self, width: i32, height: i32) -> *mut SDL_Texture {
-    if self.video_pixels.is_empty() || width <= 0 || height <= 0 {
+    if self.video_planes.is_empty() || width <= 0 || height <= 0 {
       return ptr::null_mut();
     }
     unsafe {
@@ -515,11 +542,12 @@ impl Ui {
       if self.bicubic_generation == self.video_generation {
         return self.bicubic_video;
       }
+      let (source_w, source_h) = self.video_size;
       self.bicubic = sws_getCachedContext(
         self.bicubic,
-        self.video_size.0,
-        self.video_size.1,
-        AVPixelFormat_AV_PIX_FMT_RGBA,
+        source_w,
+        source_h,
+        AVPixelFormat_AV_PIX_FMT_YUV420P,
         width,
         height,
         AVPixelFormat_AV_PIX_FMT_RGBA,
@@ -531,13 +559,35 @@ impl Ui {
       if self.bicubic.is_null() {
         return ptr::null_mut();
       }
+      // Scale and convert in one pass with the same matrix and range the
+      // renderer applies to the YUV texture, so switching scaling modes does
+      // not shift colours. Mirror SDL's automatic choice for unknown matrices.
+      let matrix = match self.video_matrix {
+        media::ColorMatrix::Bt601 => SWS_CS_ITU601,
+        media::ColorMatrix::Bt709 => SWS_CS_ITU709,
+        media::ColorMatrix::Unknown if source_h <= 576 => SWS_CS_ITU601,
+        media::ColorMatrix::Unknown => SWS_CS_ITU709,
+      } as i32;
+      sws_setColorspaceDetails(
+        self.bicubic,
+        sws_getCoefficients(matrix),
+        i32::from(self.video_full_range),
+        sws_getCoefficients(SWS_CS_DEFAULT as i32),
+        1,
+        0,
+        1 << 16,
+        1 << 16,
+      );
       self
         .bicubic_pixels
         .resize(width as usize * height as usize * 4 + 64, 0);
+      let (luma, chroma) = media::plane_lengths(source_w, source_h);
+      let pitch = media::chroma_width(source_w);
+      let planes = self.video_planes.as_ptr();
       let input = [
-        self.video_pixels.as_ptr(),
-        ptr::null(),
-        ptr::null(),
+        planes,
+        planes.add(luma),
+        planes.add(luma + chroma),
         ptr::null(),
       ];
       let output = [
@@ -549,9 +599,9 @@ impl Ui {
       if sws_scale(
         self.bicubic,
         input.as_ptr(),
-        [self.video_size.0 * 4, 0, 0, 0].as_ptr(),
+        [source_w, pitch, pitch, 0].as_ptr(),
         0,
-        self.video_size.1,
+        source_h,
         output.as_ptr(),
         [width * 4, 0, 0, 0].as_ptr(),
       ) < 0
