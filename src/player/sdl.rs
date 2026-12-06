@@ -459,6 +459,16 @@ impl Ui {
         SDL_WindowFlags_SDL_WINDOW_FULLSCREEN_DESKTOP
       };
       SDL_SetWindowFullscreen(self.window, next);
+      if next == 0 {
+        // Leaving fullscreen, SDL moves the window to its windowed position
+        // without the frame it has not been given back yet, so the window would
+        // sink by the title bar height every round trip. Apply the remembered
+        // position again once the frame is known.
+        self.restore_position = self
+          .geometry
+          .position
+          .map(|position| (position, Instant::now() + Duration::from_secs(1)));
+      }
     }
   }
 
